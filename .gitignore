@@ -4,6 +4,7 @@ __pycache__/
 .env
 data/vector_store/
 data/uploads/
+data/settings.json
 .pytest_cache/
 *.egg-info/
 dist/

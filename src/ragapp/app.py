@@ -11,60 +11,146 @@ from dataclasses import replace
 import streamlit as st
 
 from ragapp.answering import answer_question
-from ragapp.config import Settings, get_settings
+from ragapp.config import (
+    MAX_CHUNK_OVERLAP,
+    MAX_CHUNK_SIZE,
+    MAX_RELEVANCE_THRESHOLD,
+    MAX_TOP_K,
+    MIN_CHUNK_SIZE,
+    Settings,
+    SettingsConfigurationError,
+    get_settings,
+)
 from ragapp.ingestion import SUPPORTED_EXTENSIONS, chunk_document
+from ragapp.models import SearchHit
+from ragapp.openrouter import OpenRouterError
+from ragapp.preferences import PreferencesFileError, load_preferences, save_preferences
 from ragapp.vector_store import VectorStore
 
 
 def _get_store(settings: Settings) -> VectorStore:
-    sig = (settings.embedding_mode, bool(settings.openai_api_key), str(settings.vector_store_dir))
+    sig = (settings.embedding_mode, str(settings.vector_store_dir))
     if "store" not in st.session_state or st.session_state.get("store_sig") != sig:
         st.session_state["store"] = VectorStore(
             store_dir=settings.vector_store_dir,
             embedding_mode=settings.embedding_mode,
-            openai_api_key=settings.openai_api_key,
-            openai_embedding_model=settings.openai_embedding_model,
         )
         st.session_state["store_sig"] = sig
     return st.session_state["store"]
 
 
+def render_sources(hits: list[SearchHit]) -> None:
+    if not hits:
+        return
+    with st.expander(f"Sources ({len(hits)})", expanded=False):
+        for i, hit in enumerate(hits, 1):
+            st.markdown(f"**[{i}] {hit.chunk.citation()}** · relevance `{hit.score:.2f}`")
+            st.write(hit.chunk.text)
+            if i < len(hits):
+                st.divider()
+
+
 def main() -> None:
-    st.set_page_config(page_title="RAG App", page_icon="📚", layout="wide")
-    base = get_settings()
+    st.set_page_config(page_title="Document Assistant", page_icon="📚", layout="wide")
+    st.markdown(
+        """
+        <style>
+        [data-testid="stMainBlockContainer"] {
+            padding-top: 1rem;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+    try:
+        environment_settings = get_settings()
+    except SettingsConfigurationError as exc:
+        st.error(f"Application configuration error: {exc}")
+        st.info("Copy .env.example to .env and provide the required configuration values.")
+        st.stop()
+    preferences_error = None
+    try:
+        base = load_preferences(environment_settings)
+    except PreferencesFileError as exc:
+        base = environment_settings
+        preferences_error = str(exc)
 
     # ------------------------------------------------------------------ #
     # Sidebar: settings (defaults from .env, overridable per session)
     # ------------------------------------------------------------------ #
     with st.sidebar:
-        st.header("⚙️ Settings")
-        embedding_mode = st.radio(
-            "Embeddings",
-            ["tfidf", "openai"],
-            index=0 if base.embedding_mode == "tfidf" else 1,
-            help="TF-IDF works offline. OpenAI needs a key (sidebar below or OPENAI_API_KEY in .env).",
-        )
-        openai_key = st.text_input(
-            "OpenAI API key (optional)", type="password",
-            value=base.openai_api_key or "",
+        st.header("Settings")
+        openrouter_key = st.text_input(
+            "OpenRouter API key", type="password",
+            value=base.openrouter_api_key or "",
+            help="Set OPENROUTER_API_KEY in .env or enter it here. It is never saved to settings.json.",
         )
         provider = st.selectbox(
-            "Answering LLM",
-            ["auto", "ollama", "openai", "extractive"],
-            index=["auto", "ollama", "openai", "extractive"].index(base.llm_provider)
-            if base.llm_provider in ["auto", "ollama", "openai", "extractive"] else 0,
-            help="auto: try Ollama (local), then OpenAI, then extractive passages.",
+            "Answer generation",
+            ["openrouter", "extractive"],
+            index=["openrouter", "extractive"].index(base.llm_provider),
+            format_func=lambda value: (
+                "OpenRouter" if value == "openrouter" else "Extractive (offline)"
+            ),
+            help="OpenRouter generates answers with your selected model. Extractive is local.",
         )
-        ollama_model = st.text_input("Ollama model", value=base.ollama_model)
-        ollama_url = st.text_input("Ollama URL", value=base.ollama_base_url)
+        openrouter_model = st.text_input(
+            "OpenRouter model ID",
+            value=base.openrouter_model,
+            help="Enter any model ID available on OpenRouter, such as provider/model-name.",
+        )
 
         st.divider()
-        st.header("✂️ Chunking & retrieval")
-        chunk_size = st.slider("Chunk size (chars)", 300, 3000, base.chunk_size, step=100)
-        overlap = st.slider("Overlap (chars)", 0, 500, base.chunk_overlap, step=50)
-        top_k = st.slider("Chunks retrieved (top-k)", 1, 10, base.top_k)
+        st.header("Chunking & retrieval")
+        chunking_options = {
+            "Fixed-Size (with Overlap)": "fixed",
+            "Recursive Chunking": "recursive",
+            "Structure / Document-Based Chunking": "structure",
+            "Sentence or Paragraph Chunking": "sentence_paragraph",
+            "Semantic Chunking": "semantic",
+            "LLM / Agentic or Context-Enriched Chunking": "context_enriched",
+            "Sliding Window / Chunk Expansion": "sliding_window",
+        }
+        strategy_values = list(chunking_options.values())
+        chunking_strategy = st.selectbox(
+            "Chunking method",
+            list(chunking_options),
+            index=(
+                strategy_values.index(base.chunking_strategy)
+                if base.chunking_strategy in strategy_values
+                else strategy_values.index("sentence_paragraph")
+            ),
+            help=(
+                "Semantic Chunking uses local TF-IDF similarity. LLM / Context-Enriched "
+                "sends document text to OpenRouter using the selected model."
+            ),
+        )
+        st.caption(
+            "The selected method applies to new indexing only. Clear and re-index existing "
+            "documents to rebuild their chunks."
+        )
+        chunk_size = st.slider(
+            "Chunk size (chars)",
+            MIN_CHUNK_SIZE,
+            MAX_CHUNK_SIZE,
+            base.chunk_size,
+            step=100,
+        )
+        overlap_max = min(MAX_CHUNK_OVERLAP, chunk_size - 1)
+        overlap = st.slider(
+            "Overlap (chars)",
+            0,
+            overlap_max,
+            min(base.chunk_overlap, overlap_max),
+            step=50,
+        )
+        top_k = st.slider("Chunks retrieved (top-k)", 1, MAX_TOP_K, base.top_k)
         threshold = st.slider(
-            "Relevance threshold", 0.0, 0.5, base.relevance_threshold, step=0.01,
+            "Relevance threshold",
+            0.0,
+            MAX_RELEVANCE_THRESHOLD,
+            base.relevance_threshold,
+            step=0.01,
             help="Chunks scoring below this cosine similarity are excluded, so unrelated "
                  "questions return 'nothing found' instead of the same old chunks.",
         )
@@ -72,24 +158,35 @@ def main() -> None:
             "MMR diversity (λ)", 0.0, 1.0, base.mmr_lambda, step=0.05,
             help="1.0 = pure relevance, 0.0 = maximum diversity. 0.7 is a good default.",
         )
+        if preferences_error:
+            st.error(preferences_error)
+        else:
+            st.caption("Non-secret settings are saved automatically.")
 
     settings = replace(
         base,
-        embedding_mode=embedding_mode,
-        openai_api_key=openai_key or None,
+        openrouter_api_key=openrouter_key or None,
+        openrouter_model=openrouter_model.strip(),
         llm_provider=provider,
-        ollama_model=ollama_model,
-        ollama_base_url=ollama_url.rstrip("/"),
+        chunking_strategy=chunking_options[chunking_strategy],
         top_k=top_k,
         relevance_threshold=threshold,
         mmr_lambda=mmr_lambda,
     )
+    if preferences_error is None:
+        try:
+            save_preferences(settings)
+        except PreferencesFileError as exc:
+            preferences_error = str(exc)
+            with st.sidebar:
+                st.error(preferences_error)
     store = _get_store(settings)
     stats = store.stats()
 
     with st.sidebar:
         st.divider()
-        st.header("🗄️ Vector DB")
+        st.header("Vector database")
+        st.caption(f"Storage path: `{settings.vector_store_dir}`")
         st.metric("Indexed chunks", stats["total_chunks"])
         st.caption(f"Mode: `{stats['embedding_mode']}` · Dimension: `{stats['dimension']}`")
         if stats["documents"]:
@@ -97,10 +194,10 @@ def main() -> None:
             for source, count in sorted(stats["documents"].items()):
                 col1, col2 = st.columns([3, 1])
                 col1.write(f"{source} — {count} chunks")
-                if col2.button("🗑️", key=f"del_{source}", help=f"Remove {source}"):
+                if col2.button("Remove", key=f"del_{source}", help=f"Remove {source}"):
                     store.delete_source(source)
                     st.rerun()
-        if st.button("Clear entire DB", disabled=stats["total_chunks"] == 0):
+        if st.button("Clear database", disabled=stats["total_chunks"] == 0):
             store.clear()
             st.session_state["messages"] = []
             st.rerun()
@@ -108,49 +205,69 @@ def main() -> None:
     # ------------------------------------------------------------------ #
     # Main: upload + ingest
     # ------------------------------------------------------------------ #
-    st.title("📚 RAG App — Chat with your documents")
+    st.title("📄 Document Assistant")
     st.caption(
-        "Upload documents, they are chunked, embedded and stored in a persistent "
-        "vector DB. Then ask questions — irrelevant questions now return "
-        "'nothing found' instead of unrelated chunks."
+        "Ask questions about your documents and get concise answers with supporting sources."
     )
+    index_notice = st.session_state.pop("index_notice", None)
+    if index_notice:
+        st.success(index_notice)
+    for error in st.session_state.pop("index_errors", []):
+        st.error(error)
 
+    st.subheader("Add or update documents")
     uploaded = st.file_uploader(
-        "Upload documents", type=SUPPORTED_EXTENSIONS, accept_multiple_files=True
+        "Supported formats: pdf, docx, txt, md, csv, json, html, log",
+        type=SUPPORTED_EXTENSIONS,
+        accept_multiple_files=True,
+        help="A file with the same name replaces its indexed version. New filenames are added.",
     )
-    col1, col2 = st.columns([1, 3])
-    with col1:
-        process = st.button("Process & index", type="primary", disabled=not uploaded)
-    with col2:
-        st.caption(
-            f"Supported: {', '.join(SUPPORTED_EXTENSIONS)} · "
-            f"Stored in `{settings.vector_store_dir}` (survives restarts)"
-        )
+    process = st.button("Process & index", type="primary", disabled=not uploaded)
 
     if process and uploaded:
-        total = 0
+        new_documents = 0
+        updated_documents = 0
+        errors: list[str] = []
+        existing_sources = set(store.stats()["documents"])
         with st.spinner("Extracting text, chunking and embedding…"):
             for f in uploaded:
                 try:
-                    chunks = chunk_document(f.getvalue(), f.name, chunk_size, overlap)
-                    n = store.add_chunks(chunks)
-                    total += n
-                    st.success(f"✅ {f.name}: {n} chunks indexed")
+                    chunks = chunk_document(
+                        f.getvalue(), f.name, chunk_size, overlap,
+                        settings.chunking_strategy,
+                        settings.openrouter_api_key,
+                        settings.openrouter_model,
+                        settings.openrouter_base_url,
+                    )
+                    if not chunks:
+                        errors.append(
+                            f"{f.name}: no readable text was found; any existing indexed version was kept."
+                        )
+                        continue
+                    is_update = f.name in existing_sources
+                    store.replace_source(f.name, chunks)
+                    existing_sources.add(f.name)
+                    if is_update:
+                        updated_documents += 1
+                    else:
+                        new_documents += 1
                 except Exception as e:
-                    st.error(f"❌ {f.name}: {e}")
-        if total:
-            st.toast(f"Indexed {total} new chunks")
-
-    with st.expander("✍️ Or paste text directly"):
-        text = st.text_area("Text", height=120, key="paste_text")
-        title = st.text_input("Source name", value="pasted-text.txt")
-        if st.button("Index pasted text"):
-            chunks = chunk_document(
-                text.encode(), title or "pasted-text.txt", chunk_size, overlap
-            )
-            n = store.add_chunks(chunks)
-            st.success(f"✅ Indexed {n} chunks from {title}")
+                    errors.append(f"{f.name}: {e}")
+        if new_documents or updated_documents:
+            if new_documents and updated_documents:
+                notice = (
+                    f"Added {new_documents} new document(s) and updated "
+                    f"{updated_documents} existing document(s)."
+                )
+            elif new_documents:
+                notice = f"Added {new_documents} new document(s)."
+            else:
+                notice = f"Updated {updated_documents} existing document(s)."
+            st.session_state["index_notice"] = notice
+            st.session_state["index_errors"] = errors
             st.rerun()
+        for error in errors:
+            st.error(error)
 
     st.divider()
 
@@ -160,17 +277,28 @@ def main() -> None:
     if "messages" not in st.session_state:
         st.session_state["messages"] = []
 
+    if not st.session_state["messages"]:
+        with st.chat_message("assistant"):
+            if stats["total_chunks"] == 0:
+                st.markdown(
+                    "Welcome! Upload documents above and select **Process & index**. "
+                    "I can answer questions once the documents are ready."
+                )
+            else:
+                st.markdown(
+                    "Your documents are ready. What would you like to know about them?"
+                )
+
     for msg in st.session_state["messages"]:
         with st.chat_message(msg["role"]):
             st.markdown(msg["content"])
-            if msg.get("sources"):
-                with st.expander("Sources"):
-                    for hit in msg["sources"]:
-                        st.markdown(f"**{hit.chunk.citation()}** · relevance `{hit.score:.2f}`")
-                        st.write(hit.chunk.text)
+            if msg["role"] == "assistant" and msg.get("sources"):
+                render_sources(msg["sources"])
 
-    question = st.chat_input(
-        "Ask a question about your documents…", disabled=stats["total_chunks"] == 0
+    question = (
+        st.chat_input("Ask a question about your indexed documents…")
+        if stats["total_chunks"] > 0
+        else None
     )
     if question:
         st.session_state["messages"].append({"role": "user", "content": question})
@@ -179,18 +307,21 @@ def main() -> None:
 
         with st.chat_message("assistant"):
             with st.spinner("Searching vector DB and generating answer…"):
-                answer, hits, used = answer_question(store, question, settings)
-            st.markdown(answer)
-            st.caption(f"Answered via: `{used}` · {len(hits)} source chunk(s)")
-            if hits:
-                with st.expander("Sources"):
-                    for hit in hits:
-                        st.markdown(f"**{hit.chunk.citation()}** · relevance `{hit.score:.2f}`")
-                        st.write(hit.chunk.text)
+                try:
+                    answer, hits, _ = answer_question(store, question, settings)
+                except OpenRouterError as exc:
+                    answer = f"OpenRouter request failed: {exc}"
+                    hits = []
+                    st.error(answer)
+                else:
+                    st.markdown(answer)
+                    if hits:
+                        st.caption(f"{len(hits)} supporting source(s)")
+                        render_sources(hits)
 
-        st.session_state["messages"].append(
-            {"role": "assistant", "content": answer, "sources": hits}
-        )
+            st.session_state["messages"].append(
+                {"role": "assistant", "content": answer, "sources": hits}
+            )
 
     if st.session_state["messages"] and st.button("Clear chat"):
         st.session_state["messages"] = []

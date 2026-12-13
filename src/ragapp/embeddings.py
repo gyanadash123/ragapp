@@ -1,10 +1,8 @@
-"""Embedding providers: offline TF-IDF (default) or OpenAI."""
+"""Offline TF-IDF embeddings."""
 
 from __future__ import annotations
 
 import pickle
-from typing import Optional
-
 import numpy as np
 
 
@@ -49,35 +47,7 @@ class TfidfEmbedder:
             self.vectorizer = pickle.load(f)
 
 
-class OpenAIEmbedder:
-    def __init__(self, api_key: str, model: str = "text-embedding-3-small"):
-        self.api_key = api_key
-        self.model = model
-
-    def _embed(self, texts: list[str]) -> np.ndarray:
-        from openai import OpenAI
-
-        client = OpenAI(api_key=self.api_key)
-        resp = client.embeddings.create(model=self.model, input=texts)
-        vecs = np.array([d.embedding for d in resp.data], dtype=np.float32)
-        return vecs / (np.linalg.norm(vecs, axis=1, keepdims=True) + 1e-12)
-
-    def fit(self, texts: list[str]) -> np.ndarray:
-        return self._embed(texts)
-
-    def transform(self, texts: list[str]) -> np.ndarray:
-        return self._embed(texts)
-
-    def save(self, path) -> None:
-        pass  # stateless
-
-    def load(self, path) -> None:
-        pass  # stateless
-
-
-def make_embedder(mode: str, openai_api_key: Optional[str], openai_model: str):
-    if mode == "openai":
-        if not openai_api_key:
-            raise ValueError("OpenAI embeddings require OPENAI_API_KEY (set it in .env or the sidebar).")
-        return OpenAIEmbedder(openai_api_key, openai_model)
+def make_embedder(mode: str) -> TfidfEmbedder:
+    if mode != "tfidf":
+        raise ValueError(f"Unsupported embedding mode: {mode}")
     return TfidfEmbedder()

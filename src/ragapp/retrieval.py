@@ -54,7 +54,7 @@ def retrieve(
     mmr_lambda: float = 0.7,
     candidate_pool: int = 20,
 ) -> list[SearchHit]:
-    """Threshold-filtered, MMR-diversified retrieval. Returns [] if nothing is relevant."""
+    """Return relevant, MMR-selected hits ordered by descending query relevance."""
     raw = store.search_raw(query, top_k=max(candidate_pool, top_k))
     if not raw:
         return []
@@ -63,4 +63,5 @@ def retrieve(
     if not candidates:
         return []
     picked = mmr_rerank(store, candidates, scores, top_k, mmr_lambda)
-    return [SearchHit(chunk=store.chunks[i], score=scores[i]) for i in picked]
+    hits = [SearchHit(chunk=store.chunks[i], score=scores[i]) for i in picked]
+    return sorted(hits, key=lambda hit: hit.score, reverse=True)

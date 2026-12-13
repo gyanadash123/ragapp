@@ -17,13 +17,11 @@ class VectorStore:
     def __init__(
         self,
         store_dir: Path | str,
-        embedding_mode: str = "tfidf",
-        openai_api_key: Optional[str] = None,
-        openai_embedding_model: str = "text-embedding-3-small",
+        embedding_mode: str,
     ):
         self.store_dir = Path(store_dir)
         self.embedding_mode = embedding_mode
-        self.embedder = make_embedder(embedding_mode, openai_api_key, openai_embedding_model)
+        self.embedder = make_embedder(embedding_mode)
         self.chunks: list[Chunk] = []
         self.embeddings: Optional[np.ndarray] = None  # L2-normalized rows
         self.load()
@@ -38,6 +36,30 @@ class VectorStore:
             c.chunk_index = base + i
         self.chunks.extend(new_chunks)
         self._reembed()
+        self.save()
+        return len(new_chunks)
+
+    def replace_source(self, source: str, new_chunks: list[Chunk]) -> int:
+        """Replace one document's chunks while preserving every other source."""
+        if not new_chunks:
+            return 0
+        if any(chunk.source != source for chunk in new_chunks):
+            raise ValueError("All replacement chunks must belong to the requested source.")
+
+        retained = [chunk for chunk in self.chunks if chunk.source != source]
+        candidate_chunks = retained + list(new_chunks)
+        for index, chunk in enumerate(candidate_chunks):
+            chunk.id = f"{chunk.source}#{index}"
+            chunk.chunk_index = index
+
+        candidate_embedder = make_embedder(self.embedding_mode)
+        candidate_embeddings = candidate_embedder.fit(
+            [chunk.text for chunk in candidate_chunks]
+        )
+
+        self.chunks = candidate_chunks
+        self.embeddings = candidate_embeddings
+        self.embedder = candidate_embedder
         self.save()
         return len(new_chunks)
 
@@ -100,14 +122,19 @@ class VectorStore:
         if not meta_path.exists():
             return
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        self.embedding_mode = meta.get("embedding_mode", self.embedding_mode)
-        # Rebuild embedder if the stored mode differs from the requested one.
-        if self.embedding_mode == "openai" and not isinstance(self.embedder, type(self.embedder)):
-            pass  # handled by caller via settings; keep simple
+        stored_embedding_mode = meta.get("embedding_mode", "tfidf")
+        self.embedding_mode = "tfidf"
         self.chunks = [Chunk(**c) for c in meta.get("chunks", [])]
+        if self.chunks and stored_embedding_mode != "tfidf":
+            self.embeddings = self.embedder.fit([chunk.text for chunk in self.chunks])
+            self.save()
+            return
         emb_path = self.store_dir / "embeddings.npy"
         if self.chunks and emb_path.exists():
-            self.embeddings = np.load(emb_path)
             vec_path = self.store_dir / "vectorizer.pkl"
             if self.embedding_mode == "tfidf" and vec_path.exists():
                 self.embedder.load(vec_path)
+                self.embeddings = np.load(emb_path)
+            else:
+                self.embeddings = self.embedder.fit([chunk.text for chunk in self.chunks])
+                self.save()
