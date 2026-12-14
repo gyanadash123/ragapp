@@ -427,6 +427,26 @@ def test_answer_question_uses_configured_openrouter_model(store, monkeypatch):
     )
 
 
+def test_answer_question_falls_back_to_offline_without_openrouter_key(store, monkeypatch):
+    def unexpected_openrouter_call(*_args, **_kwargs):
+        raise AssertionError("OpenRouter must not be called without an API key")
+
+    monkeypatch.setattr("ragapp.answering.chat_completion", unexpected_openrouter_call)
+    settings = replace(
+        Settings.from_env(),
+        llm_provider="openrouter",
+        openrouter_api_key=None,
+    )
+
+    answer, hits, provider = answer_question(
+        store, "How tall is the Eiffel Tower?", settings
+    )
+
+    assert hits
+    assert "330 metres tall" in answer
+    assert provider == "extractive"
+
+
 def test_extractive_answer_does_not_duplicate_source_passages(store):
     hits = retrieve(store, "How tall is the Eiffel Tower?", top_k=1, relevance_threshold=0.05)
     answer = extractive_answer(hits, "How tall is the Eiffel Tower?")

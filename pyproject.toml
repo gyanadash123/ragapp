@@ -7,6 +7,7 @@ name = "ragapp"
 version = "0.2.0"
 description = "Streamlit RAG app: upload documents, build a persistent vector DB, chat with cited sources."
 readme = "README.md"
+license = "MIT"
 requires-python = ">=3.11"
 dependencies = [
     "streamlit>=1.40",

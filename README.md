@@ -1,104 +1,162 @@
-# RAG App (Streamlit)
+# Document Assistant
 
-Upload documents → chunk + embed → persistent vector DB → ask questions with cited sources.
+A local-first Streamlit application for indexing documents and asking questions
+with concise answers, inline citations, and expandable source passages.
 
-Managed with [uv](https://docs.astral.sh/uv/): dependencies live in
-[pyproject.toml](pyproject.toml), the virtual environment is `.venv/`, and
-configuration lives in `.env` (see [.env.example](.env.example)).
+## Features
+
+- Supports PDF, DOCX, TXT, MD, CSV, JSON, HTML, and LOG files.
+- Offers seven chunking methods: fixed-size with overlap, recursive,
+  structure/document-based, sentence/paragraph, semantic, context-enriched, and
+  sliding-window.
+- Uses local TF-IDF retrieval with relevance filtering and diversity selection.
+- Adds or replaces indexed documents by filename and keeps the index on disk.
+- Runs offline with extractive answers, or optionally uses OpenRouter for
+  generated answers.
+
+For component responsibilities, data flows, persistence, and privacy boundaries,
+see the [system design](docs/system-design.md).
 
 ## Quick start
 
+Requirements: Python 3.11 or newer and [uv](https://docs.astral.sh/uv/).
+
+From the project root, install dependencies and create `.env` from the supplied
+template:
+
 ```powershell
-uv sync --extra dev          # create .venv and install everything from pyproject.toml
-Copy-Item .env.example .env  # configure the model, key, and application defaults
-uv run streamlit run app.py  # or: uv run ragapp
+uv sync --extra dev
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 ```
 
-Then open the URL Streamlit prints (usually http://localhost:8501), upload files, click
-**Process & index**, and ask questions in the chat box.
+On macOS or Linux, use `[ -f .env ] || cp .env.example .env` instead of the
+PowerShell command. These commands preserve an existing `.env`. Edit `.env` if
+needed, then start the app:
 
-Indexing the same filename again replaces its existing chunks; a different filename
-is added as a new document. After indexing, the app refreshes automatically so the
-chat is ready without an extra click.
+```powershell
+uv run streamlit run app.py
+```
 
-Embeddings use local TF-IDF. For generated answers, set `OPENROUTER_API_KEY` and
-choose any available OpenRouter model ID in the sidebar (or set `OPENROUTER_MODEL`
-in `.env`). Without a key, select the offline extractive answer mode. Non-secret
-sidebar settings are saved automatically to `data/settings.json`; the API key is
-never written there.
+Open the local URL printed by Streamlit, usually <http://localhost:8501>.
+The template defaults to local TF-IDF retrieval and extractive answers; no
+OpenRouter key is needed to get started.
 
-## Supported files
+To use OpenRouter, select **OpenRouter** under **Answer generation**. The
+sidebar then displays fields for the API key and model ID/name. The key can come
+from `OPENROUTER_API_KEY` in `.env` or be entered in the sidebar. If the
+OpenRouter option is selected without a key, answers fall back to local
+extractive answering. The key is not written to the preferences file.
 
-PDF, DOCX, TXT, MD, CSV, JSON, HTML, and LOG.
+Upload documents and select **Process & index**. Re-uploading a document with
+the same filename replaces its indexed chunks; a new filename is added as a
+separate document. Ask questions in the chat and expand **Sources** to inspect
+the retrieved passages.
 
-## How it works
+## Supported documents and chunking
 
-| Stage | Implementation |
+PDF text is extracted page-by-page, and page numbers are retained for
+citations. Scanned PDFs without an embedded text layer are not OCR-processed.
+DOCX paragraphs and table rows are extracted. Other supported formats are read
+as decoded text; structure-aware chunking also recognizes supported headings.
+
+Available methods:
+
+1. Fixed-Size (with Overlap)
+2. Recursive Chunking
+3. Structure / Document-Based Chunking
+4. Sentence or Paragraph Chunking
+5. Semantic Chunking (uses local TF-IDF similarity)
+6. LLM / Agentic or Context-Enriched Chunking (requires OpenRouter)
+7. Sliding Window / Chunk Expansion
+
+Chunking settings apply to new indexing. Clear and re-index documents to rebuild
+existing chunks with different settings.
+
+## Configuration and persistence
+
+The complete environment template is [.env.example](.env.example). Required
+application values are loaded from `.env` or process environment variables;
+process environment values take precedence. The API key is optional.
+
+| Variable | Purpose |
 |---|---|
-| Extraction | `pypdf` (PDF, per-page), `python-docx` (paragraphs + tables), plain-text decode for the rest — `src/ragapp/ingestion.py` |
-| Chunking | Seven selectable strategies: fixed-size, recursive, structure-aware, sentence/paragraph, local semantic, OpenRouter context-enriched, and sliding-window |
-| Embeddings | Local TF-IDF (sublinear + `min_df`) — `src/ragapp/embeddings.py` |
-| Vector DB | NumPy cosine-similarity store persisted to `data/vector_store/`; survives restarts, per-document delete + full clear in the sidebar — `src/ragapp/vector_store.py` |
-| Retrieval | Relevance threshold + MMR selection, with results and source citations ordered by descending relevance — `src/ragapp/retrieval.py` |
-| Answering | Any selected OpenRouter model; optional offline extractive mode; sources shown with relevance scores — `src/ragapp/answering.py` |
+| `EMBEDDING_MODE` | Currently supports `tfidf`. |
+| `LLM_PROVIDER` | Startup default: `openrouter` or local `extractive` mode. |
+| `OPENROUTER_API_KEY` | Optional secret; required for OpenRouter generation and context-enriched chunking. |
+| `OPENROUTER_BASE_URL` | HTTPS OpenRouter-compatible API base URL. |
+| `OPENROUTER_MODEL` | Default model ID; may be changed in the sidebar. |
+| `RELEVANCE_THRESHOLD` | Drops retrieved chunks below this cosine relevance score. |
+| `TOP_K` | Maximum number of source chunks used for an answer. |
+| `MMR_LAMBDA` | Relevance/diversity balance for retrieval selection. |
+| `CHUNKING_STRATEGY` | Default chunking strategy. |
+| `CHUNK_SIZE`, `CHUNK_OVERLAP` | Default chunk dimensions. |
+| `VECTOR_STORE_DIR` | Persistent document index location. |
+| `USER_SETTINGS_FILE` | Path to saved non-secret UI preferences. |
 
-### Why unrelated questions used to return the same chunks
+Sidebar choices are saved to `data/settings.json` (or the configured
+`USER_SETTINGS_FILE`) and override environment defaults on subsequent loads.
+The API key is excluded from that file; a key entered in the sidebar is kept
+only in the current Streamlit session. Delete the preferences file to restore
+the environment defaults.
 
-The old search always returned the top-k chunks by cosine score, with no
-relevance floor. For a query that matched nothing, it still returned the
-"least irrelevant" passages — and with few chunks indexed, top-5 was the
-whole corpus every time. Retrieval now drops chunks below
-`RELEVANCE_THRESHOLD` (default 0.08) and MMR-diversifies the survivors, so
-irrelevant questions correctly answer "nothing found".
+The vector store persists extracted chunk text and metadata in
+`data/vector_store/`; the original uploaded files are not retained by the
+application. Chat messages remain in Streamlit session state. The vectorizer is
+stored as a Python pickle, so only load vector-store directories you trust.
 
-## Configuration
+## Privacy and deployment
 
-Environment settings in `.env` (loaded by `src/ragapp/config.py`) provide the
-initial defaults. Saved sidebar preferences in `data/settings.json` are loaded
-on startup and override those defaults; delete that file to reset preferences.
-The OpenRouter API key is read from `.env` or the current browser session and
-is excluded from the preferences file. The editable preferences include the
-OpenRouter model, answering mode, chunking method, chunk size/overlap, top-k,
-relevance threshold, and MMR λ. The sentence/paragraph method is the default. Semantic
-chunking uses local TF-IDF sentence similarity. Context-enriched chunking sends
-document text to OpenRouter using the selected model and reports an error if
-the request fails. Structure-based
-chunking preserves PDF pages and recognizes DOCX/HTML/Markdown headings.
-Sliding-window chunking overlaps sentence-aligned windows during indexing.
-Changing the method affects new indexing only; clear and re-index documents to
-rebuild existing chunks. `CHUNKING_STRATEGY` accepts `fixed`, `recursive`,
-`structure`, `sentence_paragraph`, `semantic`, `context_enriched`, or
-`sliding_window`.
+TF-IDF retrieval and extractive answering run locally. When OpenRouter is used
+with a key, the question and retrieved passages are sent to the configured
+endpoint. Context-enriched chunking also sends document chunk text and nearby
+text to OpenRouter and requires a key. Choose local-only chunking and
+extractive answering when document contents must remain on the machine.
 
-## Project layout
+The application has no authentication or per-user data isolation. Use it on a
+trusted machine/network, or place it behind an authenticated gateway before
+exposing it to others. Keep `.env`, `data/`, and private documents out of public
+commits; check staged files before publishing.
 
-```
-app.py                  # root entry point -> ragapp.app:main
-pyproject.toml          # dependencies, scripts, pytest config (uv)
-.env / .env.example     # local configuration
-src/ragapp/
-  config.py             # Settings dataclass, .env loading
-  preferences.py        # validated, non-secret settings persistence
-  models.py             # Chunk, SearchHit
-  ingestion.py          # extraction + chunking
-  embeddings.py         # local TF-IDF embedder
-  openrouter.py         # shared OpenRouter chat-completions client
-  vector_store.py       # persistent NumPy vector DB
-  retrieval.py          # threshold + MMR retrieval
-  answering.py          # OpenRouter/extractive answering
-  app.py                # Streamlit UI
-tests/test_rag.py       # pytest suite (incl. retrieval regression tests)
-data/vector_store/      # created on first indexing; safe to delete to reset
-```
+## Feedback and contributions
 
-## Tests
+Bug reports and feature ideas are welcome. Use the hosting repository's issue
+or discussion tracker and include:
+
+- Operating system and Python version.
+- Steps to reproduce and the behavior you expected versus observed.
+- Relevant sanitized error output.
+
+Do not post API keys, private documents, or vector-store data. Contributions
+should include focused tests for behavior changes; run `uv run pytest -q`
+before submitting a pull request. See the [contribution guide](CONTRIBUTING.md)
+for the development workflow and contribution license terms.
+
+## Development
 
 ```powershell
+uv sync --extra dev
 uv run pytest -q
 ```
 
-## Extending
+Main entry points:
 
-Swap the NumPy store for Chroma/FAISS or TF-IDF for `sentence-transformers` by
-replacing the embedder/store classes — the UI and answering layer only depend
-on `add_chunks`, `search_raw`, `delete_source`, `clear`, `stats`.
+```text
+app.py                    Streamlit launcher
+src/ragapp/app.py         UI and application orchestration
+src/ragapp/config.py      Environment-backed configuration
+src/ragapp/preferences.py Non-secret preference persistence
+src/ragapp/ingestion.py   Document extraction and chunking
+src/ragapp/embeddings.py  Local TF-IDF embeddings
+src/ragapp/vector_store.py Persistent NumPy vector store
+src/ragapp/retrieval.py   Threshold filtering and MMR selection
+src/ragapp/answering.py   Context prompt and answer generation
+src/ragapp/openrouter.py  OpenRouter API client
+tests/                    Unit and regression tests
+docs/system-design.md     Architecture and design notes
+```
+
+## License
+
+This project is distributed under the [MIT License](LICENSE). Contributions are
+welcome and are made available under the same license; see
+[CONTRIBUTING.md](CONTRIBUTING.md).
