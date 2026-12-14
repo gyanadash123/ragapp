@@ -74,17 +74,14 @@ def main() -> None:
     except PreferencesFileError as exc:
         base = environment_settings
         preferences_error = str(exc)
+    if "openrouter_api_key_value" not in st.session_state:
+        st.session_state["openrouter_api_key_value"] = base.openrouter_api_key or ""
 
     # ------------------------------------------------------------------ #
     # Sidebar: settings (defaults from .env, overridable per session)
     # ------------------------------------------------------------------ #
     with st.sidebar:
         st.header("Settings")
-        openrouter_key = st.text_input(
-            "OpenRouter API key", type="password",
-            value=base.openrouter_api_key or "",
-            help="Set OPENROUTER_API_KEY in .env or enter it here. It is never saved to settings.json.",
-        )
         provider = st.selectbox(
             "Answer generation",
             ["openrouter", "extractive"],
@@ -94,11 +91,29 @@ def main() -> None:
             ),
             help="OpenRouter generates answers with your selected model. Extractive is local.",
         )
-        openrouter_model = st.text_input(
-            "OpenRouter model ID",
-            value=base.openrouter_model,
-            help="Enter any model ID available on OpenRouter, such as provider/model-name.",
-        )
+        if provider == "openrouter":
+            if "openrouter_api_key_widget" not in st.session_state:
+                st.session_state["openrouter_api_key_widget"] = (
+                    st.session_state["openrouter_api_key_value"]
+                )
+            openrouter_key = st.text_input(
+                "OpenRouter API Key",
+                type="password",
+                key="openrouter_api_key_widget",
+                help=(
+                    "Enter your OpenRouter key here or set OPENROUTER_API_KEY in .env. "
+                    "It is never saved to settings.json."
+                ),
+            )
+            st.session_state["openrouter_api_key_value"] = openrouter_key
+            openrouter_model = st.text_input(
+                "OpenRouter Model ID or Name",
+                value=base.openrouter_model,
+                help="Enter any model ID available on OpenRouter, such as provider/model-name.",
+            )
+        else:
+            openrouter_key = st.session_state["openrouter_api_key_value"]
+            openrouter_model = base.openrouter_model
 
         st.divider()
         st.header("Chunking & retrieval")
@@ -125,6 +140,19 @@ def main() -> None:
                 "sends document text to OpenRouter using the selected model."
             ),
         )
+        if provider == "openrouter" and not openrouter_key.strip():
+            st.info(
+                "No API key provided. Questions will use local offline retrieval "
+                "and extractive answers."
+            )
+        if (
+            chunking_options[chunking_strategy] == "context_enriched"
+            and not openrouter_key.strip()
+        ):
+            st.warning(
+                "Context-enriched chunking requires an OpenRouter API key. "
+                "Choose another chunking method to index documents offline."
+            )
         st.caption(
             "The selected method applies to new indexing only. Clear and re-index existing "
             "documents to rebuild their chunks."
@@ -165,7 +193,7 @@ def main() -> None:
 
     settings = replace(
         base,
-        openrouter_api_key=openrouter_key or None,
+        openrouter_api_key=openrouter_key.strip() or None,
         openrouter_model=openrouter_model.strip(),
         llm_provider=provider,
         chunking_strategy=chunking_options[chunking_strategy],
@@ -308,12 +336,17 @@ def main() -> None:
         with st.chat_message("assistant"):
             with st.spinner("Searching vector DB and generating answer…"):
                 try:
-                    answer, hits, _ = answer_question(store, question, settings)
+                    answer, hits, provider_used = answer_question(store, question, settings)
                 except OpenRouterError as exc:
                     answer = f"OpenRouter request failed: {exc}"
                     hits = []
                     st.error(answer)
                 else:
+                    if provider == "openrouter" and provider_used == "extractive":
+                        st.info(
+                            "No OpenRouter API key is configured; this answer was "
+                            "generated locally from your documents."
+                        )
                     st.markdown(answer)
                     if hits:
                         st.caption(f"{len(hits)} supporting source(s)")

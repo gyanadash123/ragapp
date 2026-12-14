@@ -132,6 +132,8 @@ def answer_question(
         return extractive_answer(hits, question), hits, "extractive"
     if provider != "openrouter":
         raise ValueError(f"Unsupported answering provider: {provider}")
+    if not settings.openrouter_api_key or not settings.openrouter_api_key.strip():
+        return extractive_answer(hits, question), hits, "extractive"
 
     prompt = build_prompt(question, hits)
     return answer_with_openrouter(prompt, settings), hits, "openrouter"
