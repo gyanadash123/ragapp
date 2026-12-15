@@ -3,6 +3,8 @@
 A local-first Streamlit application for indexing documents and asking questions
 with concise answers, inline citations, and expandable source passages.
 
+<img width="1207" height="660" alt="image" src="https://github.com/user-attachments/assets/0c89adf8-75c4-4d78-a401-9fca1a753360" />
+
 ## Features
 
 - Supports PDF, DOCX, TXT, MD, CSV, JSON, HTML, and LOG files.
@@ -154,8 +156,6 @@ src/ragapp/openrouter.py  OpenRouter API client
 tests/                    Unit and regression tests
 docs/system-design.md     Architecture and design notes
 ```
-
-<img width="1207" height="660" alt="image" src="https://github.com/user-attachments/assets/0c89adf8-75c4-4d78-a401-9fca1a753360" />
 
 ## License
 
