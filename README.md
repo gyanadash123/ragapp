@@ -155,6 +155,8 @@ tests/                    Unit and regression tests
 docs/system-design.md     Architecture and design notes
 ```
 
+<img width="1207" height="660" alt="image" src="https://github.com/user-attachments/assets/0c89adf8-75c4-4d78-a401-9fca1a753360" />
+
 ## License
 
 This project is distributed under the [MIT License](LICENSE). Contributions are
